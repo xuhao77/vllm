@@ -618,6 +618,32 @@ class KVConnectorBase_V1(ABC):
         return None
 
     @classmethod
+    def requires_exportable_kv_cache(cls, vllm_config: "VllmConfig") -> bool:
+        """
+        Check if this connector needs the KV cache to be shareable with another
+        process.
+
+        Connectors that hand the KV cache to a peer process for RDMA (e.g.
+        FlexKV's peer->GPU paths) need it allocated by CuMemAllocator rather
+        than by PyTorch's caching allocator. Only a CUDA VMM allocation can be
+        exported as a POSIX file descriptor and re-exported as a dma-buf in the
+        importing process, which is what registering it as an RDMA memory
+        region requires; a `cudaMalloc` pointer shared over CUDA IPC cannot be
+        registered on some drivers.
+
+        Returning True enables `enable_cumem_allocator`, so the KV cache is
+        allocated inside CuMemAllocator's pool. Everything else (weights,
+        activations) keeps using the caching allocator.
+
+        Args:
+            vllm_config (VllmConfig): the vllm config.
+
+        Returns:
+            True if this connector needs an exportable KV cache.
+        """
+        return False
+
+    @classmethod
     def requires_piecewise_for_cudagraph(cls, extra_config: dict[str, Any]) -> bool:
         """
         Check if this connector requires PIECEWISE CUDA graph mode.

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 
@@ -171,6 +172,40 @@ class FlexKVConnectorV1(KVConnectorBase_V1):
             kv_caches: dictionary of layer names to kv cache tensors.
         """
         self._flexkv_connector.register_kv_caches(kv_caches)
+
+    @classmethod
+    def requires_exportable_kv_cache(cls, vllm_config: "VllmConfig") -> bool:
+        """FlexKV's peer->GPU paths hand the KV cache to its transfer worker.
+
+        That process registers the imported memory as an RDMA memory region,
+        which only succeeds for a CUDA VMM allocation: it can be re-exported as
+        a dma-buf on the importing side, whereas a `cudaMalloc` pointer shared
+        over CUDA IPC cannot be registered on some drivers.
+
+        Only needed when peer->GPU sharing is on, so this reads the same
+        setting FlexKV itself does instead of assuming it.
+        """
+        extra_config = vllm_config.kv_transfer_config.kv_connector_extra_config
+        if "use_vmm_sharing" in extra_config:
+            return bool(extra_config["use_vmm_sharing"])
+        # FlexKV reads this env var directly; honour it so the two agree.
+        return os.environ.get("FLEXKV_USE_VMM_SHARING", "0").lower() in (
+            "1",
+            "true",
+            "yes",
+            "on",
+        )
+
+    @classmethod
+    def get_required_kvcache_layout(cls, vllm_config: "VllmConfig") -> str | None:
+        """FlexKV addresses the KV cache with strides implied by its shape.
+
+        It steps between tokens of a block by ``num_kv_heads * head_size``, so a
+        block must be token-major with a token's heads adjacent. NHD's stride
+        order lays memory out that way and HND's does not, so pin the layout
+        rather than rely on NHD happening to be the default.
+        """
+        return "NHD"
 
     # ==============================
     # Scheduler-side methods

@@ -926,6 +926,44 @@ class VllmConfig:
         # This is the same for all backends
         self.kv_transfer_config.kv_role = "kv_both"
 
+    def _maybe_enable_exportable_kv_cache(self) -> None:
+        """Enable the cumem allocator if the KV connector needs to share KV.
+
+        Must run before `_verify_kv_transfer_compat`, which treats
+        `enable_cumem_allocator` as an exemption, and before the worker builds
+        its memory-pool context around `initialize_kv_cache`.
+        """
+        if (
+            self.kv_transfer_config is None
+            or self.kv_transfer_config.kv_connector is None
+            or self.model_config is None
+            or self.model_config.enable_cumem_allocator
+        ):
+            return
+
+        from vllm.distributed.kv_transfer.kv_connector.factory import (
+            KVConnectorFactory,
+        )
+        from vllm.platforms import current_platform
+
+        connector_cls = KVConnectorFactory.get_connector_class(self.kv_transfer_config)
+        if not connector_cls.requires_exportable_kv_cache(self):
+            return
+
+        if not current_platform.is_cumem_allocator_available():
+            raise ValueError(
+                f"KV connector {self.kv_transfer_config.kv_connector} requires an "
+                "exportable KV cache, which needs the cumem allocator, but it is "
+                "not available on this platform."
+            )
+
+        logger.info_once(
+            "Enabling cumem allocator because KV connector %s requires an "
+            "exportable KV cache.",
+            connector_cls.__name__,
+        )
+        self.model_config.enable_cumem_allocator = True
+
     def _verify_kv_transfer_compat(self) -> None:
         """Reject configurations that silently corrupt KV transfers."""
         if (
@@ -1702,6 +1740,7 @@ class VllmConfig:
             if "-quant_fp8" not in custom_ops:
                 custom_ops.append("+quant_fp8")
 
+        self._maybe_enable_exportable_kv_cache()
         self._verify_kv_transfer_compat()
         # Log the custom passes that are enabled
         self.compilation_config.pass_config.log_enabled_passes()
