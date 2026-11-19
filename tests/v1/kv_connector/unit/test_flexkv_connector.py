@@ -19,7 +19,7 @@ import pytest
 import torch
 
 from vllm.config import KVTransferConfig, VllmConfig
-from vllm.config.kv_transfer import KVRole
+from vllm.config.kv_transfer import KVCacheAccess, KVRole
 from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorRole
 from vllm.v1.kv_cache_interface import KVCacheConfig
 
@@ -125,6 +125,61 @@ class TestFlexKVConnectorImportError:
         assert "https://github.com/taco-project/FlexKV" in str(exc_info.value)
 
 
+class TestFlexKVConnectorConfig:
+    def test_kv_cache_config_is_forwarded(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.flexkv_connector import (
+            FlexKVConnectorV1,
+        )
+
+        vllm_config = _make_vllm_config()
+        kv_cache_config = _make_kv_cache_config()
+        with _install_flexkv_mock(MagicMock()):
+            FlexKVConnectorV1(vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config)
+            impl_cls = sys.modules[
+                "flexkv.integration.vllm.vllm_v1_adapter"
+            ].FlexKVConnectorV1Impl
+        impl_cls.assert_called_once_with(
+            vllm_config, KVConnectorRole.SCHEDULER, kv_cache_config
+        )
+
+    def test_requires_token_major_layout(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.flexkv_connector import (
+            FlexKVConnectorV1,
+        )
+
+        assert FlexKVConnectorV1.get_required_kvcache_layout(MagicMock()) == "LBNHC"
+
+    def test_piecewise_cudagraph_required_only_for_layerwise(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.flexkv_connector import (
+            FlexKVConnectorV1,
+        )
+
+        assert FlexKVConnectorV1.requires_piecewise_for_cudagraph(
+            {"use_layerwise": True}
+        )
+        assert not FlexKVConnectorV1.requires_piecewise_for_cudagraph({})
+
+    def test_kv_cache_shared_through_legacy_cuda_ipc(self):
+        """CUDA IPC cannot export the extensible KV cache's driver-mapped
+        memory, so vLLM must keep it off for FlexKV."""
+        kv_transfer_config = KVTransferConfig(
+            kv_connector="FlexKVConnectorV1", kv_role="kv_both"
+        )
+        assert kv_transfer_config.kv_cache_access() == KVCacheAccess.LEGACY_IPC
+
+    def test_saves_are_best_effort(self):
+        connector = _build_connector(_make_vllm_config(), MagicMock())
+        assert not connector.requires_kv_delivery
+
+    def test_supports_hma(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.base import supports_hma
+        from vllm.distributed.kv_transfer.kv_connector.v1.flexkv_connector import (
+            FlexKVConnectorV1,
+        )
+
+        assert supports_hma(FlexKVConnectorV1)
+
+
 class TestFlexKVConnectorDelegation:
     """All public API methods should be forwarded to the impl."""
 
@@ -165,6 +220,13 @@ class TestFlexKVConnectorDelegation:
         impl.get_finished.assert_called_once_with({"req1"})
         assert result == ({"req1"}, None)
 
+    def test_get_transfer_results(self, connector_and_impl):
+        connector, impl = connector_and_impl
+        results = MagicMock()
+        impl.get_transfer_results.return_value = results
+        assert connector.get_transfer_results({"req1"}) is results
+        impl.get_transfer_results.assert_called_once_with({"req1"})
+
     def test_register_kv_caches(self, connector_and_impl):
         connector, impl = connector_and_impl
         kv_caches = {"layer_0": torch.zeros(1)}
@@ -186,6 +248,12 @@ class TestFlexKVConnectorDelegation:
         connector.update_state_after_alloc(req, blocks, 4)
         impl.update_state_after_alloc.assert_called_once_with(req, blocks, 4)
 
+    def test_on_new_request(self, connector_and_impl):
+        connector, impl = connector_and_impl
+        req = MagicMock()
+        connector.on_new_request(req)
+        impl.on_new_request.assert_called_once_with(req)
+
     def test_build_connector_meta(self, connector_and_impl):
         connector, impl = connector_and_impl
         sched_out = MagicMock()
@@ -206,6 +274,21 @@ class TestFlexKVConnectorDelegation:
         impl.request_finished.assert_called_once_with(req, [1, 2, 3])
         assert result == (True, {"key": "val"})
 
+    def test_request_finished_all_groups(self, connector_and_impl):
+        connector, impl = connector_and_impl
+        req = MagicMock()
+        impl.request_finished_all_groups.return_value = (False, None)
+        result = connector.request_finished_all_groups(req, ([1], [2, 3]))
+        impl.request_finished_all_groups.assert_called_once_with(req, ([1], [2, 3]))
+        assert result == (False, None)
+
+    def test_get_loaded_kv_cache_group_ids(self, connector_and_impl):
+        connector, impl = connector_and_impl
+        req = MagicMock()
+        impl.get_loaded_kv_cache_group_ids.return_value = (1,)
+        assert connector.get_loaded_kv_cache_group_ids(req) == (1,)
+        impl.get_loaded_kv_cache_group_ids.assert_called_once_with(req)
+
     def test_take_events(self, connector_and_impl):
         connector, impl = connector_and_impl
         impl.take_events.return_value = iter([])
@@ -219,6 +302,21 @@ class TestFlexKVConnectorDelegation:
         impl.get_kv_connector_stats.assert_called_once()
         assert result is None
 
+    def test_build_kv_connector_stats(self):
+        from vllm.distributed.kv_transfer.kv_connector.v1.flexkv_connector import (
+            FlexKVConnectorV1,
+        )
+
+        with _install_flexkv_mock(MagicMock()):
+            impl_cls = sys.modules[
+                "flexkv.integration.vllm.vllm_v1_adapter"
+            ].FlexKVConnectorV1Impl
+            stats = FlexKVConnectorV1.build_kv_connector_stats({"num_get_requests": 1})
+        impl_cls.build_kv_connector_stats.assert_called_once_with(
+            {"num_get_requests": 1}
+        )
+        assert stats is impl_cls.build_kv_connector_stats.return_value
+
     def test_get_block_ids_with_load_errors(self, connector_and_impl):
         connector, impl = connector_and_impl
         impl.get_block_ids_with_load_errors.return_value = {7, 8}
@@ -229,3 +327,42 @@ class TestFlexKVConnectorDelegation:
         connector, impl = connector_and_impl
         connector.wait_for_layer_load("layer_0")
         impl.wait_for_layer_load.assert_called_once_with("layer_0")
+
+    def test_connector_metadata(self, connector_and_impl):
+        connector, impl = connector_and_impl
+        metadata = MagicMock()
+        connector.bind_connector_metadata(metadata)
+        assert connector._get_connector_metadata() is metadata
+        impl.bind_connector_metadata.assert_called_once_with(metadata)
+
+        connector.clear_connector_metadata()
+        assert not connector.has_connector_metadata()
+        impl.clear_connector_metadata.assert_called_once()
+
+    def test_sleep_and_wake(self, connector_and_impl):
+        connector, impl = connector_and_impl
+        connector.unregister_kv_caches()
+        impl.unregister_kv_caches.assert_called_once()
+        connector.restore_kv_caches()
+        impl.restore_kv_caches.assert_called_once()
+
+    @pytest.mark.parametrize("result", [True, False])
+    def test_reset_cache(self, connector_and_impl, result):
+        connector, impl = connector_and_impl
+        impl.reset_cache.return_value = result
+        assert connector.reset_cache() is result
+        impl.reset_cache.assert_called_once()
+
+    @pytest.mark.parametrize("result", [True, False])
+    def test_has_pending_push_work(self, connector_and_impl, result):
+        connector, impl = connector_and_impl
+        impl.has_pending_push_work.return_value = result
+        assert connector.has_pending_push_work() is result
+        impl.has_pending_push_work.assert_called_once()
+
+    @pytest.mark.parametrize("result", [True, False])
+    def test_has_pending_block_frees(self, connector_and_impl, result):
+        connector, impl = connector_and_impl
+        impl.has_pending_block_frees.return_value = result
+        assert connector.has_pending_block_frees() is result
+        impl.has_pending_block_frees.assert_called_once()
